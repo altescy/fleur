@@ -1,7 +1,7 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=error
 """Check that a component's view, commands and subscriptions only produce messages its update handles."""
 
-from fleur import Array, Cmd, Component, Cond, Model, ModelUpdate, Msg, MsgGroup, State, Sub, Update
+from fleur import Array, Cmd, Component, Cond, Expr, Model, ModelUpdate, Msg, MsgGroup, State, Sub, Update
 from fleur.core import (
     DialogCloseEvent,
     DomEvents,
@@ -12,6 +12,7 @@ from fleur.core import (
     ToastCloseEvent,
     ToggleEvent,
 )
+from fleur.core.function import Function
 from fleur.ui import Box, Button, Combobox, Dialog, Form, Input, Popover, Text, Toast, VStack, field, tabs
 
 
@@ -144,11 +145,11 @@ def _count_from_input(event: InputEvent) -> ModelUpdate[Counter]:
     return State.unchanged()
 
 
-def _count_from_context(value: int) -> ModelUpdate[Counter]:
+def _count_from_context(value: Expr[int]) -> ModelUpdate[Counter]:
     return State.set(Counter.count, value)
 
 
-def _count_from_text(value: str) -> ModelUpdate[Counter]:
+def _count_from_text(value: Expr[str]) -> ModelUpdate[Counter]:
     return State.set(Counter.count, 0)
 
 
@@ -162,3 +163,40 @@ def event_and_context_types() -> None:
         Actions.INC.then(lambda event: _count_from_input(event)),  # pyright: ignore[reportArgumentType]
         Actions.PICK.then(lambda event, context: _count_from_text(context)),  # pyright: ignore[reportArgumentType]
     )
+
+
+class Values(MsgGroup):
+    TEXT: Msg[str, str] = Msg()
+
+
+def reject_python_methods() -> None:
+    Actions.TYPE.then(lambda event: _count_from_text(event.value.strip()))  # pyright: ignore[reportAttributeAccessIssue]
+    Values.TEXT.then(lambda event: _count_from_text(event.strip()))  # pyright: ignore[reportAttributeAccessIssue]
+    Values.TEXT.then(lambda _, context: _count_from_text(context.strip()))  # pyright: ignore[reportAttributeAccessIssue]
+    Values.TEXT.then(lambda event: State.set(Panel.tab, event.strip()))  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class Clock(MsgGroup):
+    TIME: Msg[int] = Msg()
+    INVALID: Msg[str] = Msg()
+
+
+def interval_events() -> None:
+    Sub.interval("clock", 1000, Clock.TIME)
+    Sub.interval("clock", 1000, Actions.TICK)
+    Sub.interval("clock", 1000, Clock.INVALID)  # pyright: ignore[reportArgumentType]
+    Sub.interval("clock", 1000, Actions.INC)  # pyright: ignore[reportArgumentType]
+
+
+class Transforms(MsgGroup):
+    APPLY: Msg[InputEvent, Function[[int], int]] = Msg()
+
+
+def function_context(model: Counter, combine: Expr[Function[[int, str], int]]) -> None:
+    Transforms.APPLY.then(lambda _, fn: State.set(Counter.count, fn(model.count)))
+    Transforms.APPLY.then(lambda _, fn: State.set(Counter.count, fn(2)))
+    Transforms.APPLY.then(lambda _, fn: State.set(Counter.count, fn("bad", None)))  # pyright: ignore[reportCallIssue]
+    Transforms.APPLY.then(lambda _, fn: State.set(Counter.count, fn("bad")))  # pyright: ignore[reportCallIssue, reportArgumentType]
+    Transforms.APPLY.then(lambda _, fn: State.set(Counter.count, fn()))  # pyright: ignore[reportCallIssue]
+    combine(model.count, "name")
+    combine("name", model.count)  # pyright: ignore[reportCallIssue, reportArgumentType]

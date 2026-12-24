@@ -9,13 +9,14 @@ from fleur.js.ast import (
     ESTreeExpression,
     ESTreeFunctionBody,
     ESTreeFunctionExpression,
-    ESTreeIdentifier,
+    ESTreeGeneratedIdentifier,
     ESTreeReturnStatement,
 )
-from fleur.js.builder import ident, object_expr
+from fleur.js.builder import function_expr, ident, object_expr, variable
 
+from ._refs import value_type
 from .cmd import Cmd
-from .model import Model, model_ref
+from .model import Model, _model_ref
 from .runtime import COMPONENT_INIT, COMPONENT_SUBSCRIPTIONS, COMPONENT_UPDATE, COMPONENT_VIEW, MODEL_IDENT
 from .sub import Sub
 from .types import ModelT, MsgGroupT
@@ -27,14 +28,6 @@ from .view import View
 class _Init(Generic[ModelT, MsgGroupT]):
     model: ModelT
     cmd: Cmd[ModelT, MsgGroupT] = field(default_factory=Cmd.none)
-
-
-def _model_function(body: ESTreeExpression) -> ESTreeFunctionExpression:
-    return ESTreeFunctionExpression(
-        id=None,
-        params=[ESTreeIdentifier(name=MODEL_IDENT)],
-        body=ESTreeFunctionBody(body=[ESTreeReturnStatement(argument=body)]),
-    )
 
 
 class Component(Model, Generic[ModelT, MsgGroupT]):
@@ -63,16 +56,27 @@ class Component(Model, Generic[ModelT, MsgGroupT]):
         """The model type, taken from the initial model."""
         return type(self.init.model)
 
-    def _model(self) -> ModelT:
-        return model_ref(self.model_type, ident(MODEL_IDENT))
+    def _model(self, binding: ESTreeGeneratedIdentifier) -> ModelT:
+        return _model_ref(self.model_type, binding, value_type(self.init.model))
 
     def compile_update(self) -> ESTreeExpression:
         """The update as a JavaScript function of the model and the message."""
-        return self.update(self._model()).__compile__()
+        model = ESTreeGeneratedIdentifier()
+        return self.update(self._model(model))._compile(model)
+
+    def compile_view(self) -> ESTreeFunctionExpression:
+        """The view as a JavaScript function of this component's model."""
+        model = ESTreeGeneratedIdentifier()
+        body = self.view(self._model(model)).__compile__()
+        # Internal forwarding reads the local parameter. User expressions capture
+        # a unique binding even when embedded in another component's function.
+        param = ident(MODEL_IDENT)
+        return function_expr([param], variable(model, param), ESTreeReturnStatement(body))
 
     def __compile__(self) -> ESTreeExpression:
         init_model, init_cmd = self.init.model, self.init.cmd
-        subscriptions = Sub.none() if self.subscriptions is None else self.subscriptions(self._model())
+        model = ESTreeGeneratedIdentifier()
+        subscriptions = Sub.none() if self.subscriptions is None else self.subscriptions(self._model(model))
 
         init_fn = ESTreeFunctionExpression(
             id=None,
@@ -92,7 +96,7 @@ class Component(Model, Generic[ModelT, MsgGroupT]):
             [
                 (COMPONENT_INIT, init_fn),
                 (COMPONENT_UPDATE, self.compile_update()),
-                (COMPONENT_VIEW, _model_function(self.view(self._model()).__compile__())),
-                (COMPONENT_SUBSCRIPTIONS, _model_function(subscriptions.__compile__())),
+                (COMPONENT_VIEW, self.compile_view()),
+                (COMPONENT_SUBSCRIPTIONS, function_expr([model], ESTreeReturnStatement(subscriptions.__compile__()))),
             ]
         )

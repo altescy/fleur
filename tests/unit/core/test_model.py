@@ -26,6 +26,15 @@ class ParentModel(Model):
     child: State[ChildModel]
 
 
+class Profile(Model):
+    _prefix: State[str]
+    child: State[ChildModel]
+
+    @property
+    def label(self) -> Expr[str]:
+        return self._prefix + self.child.name
+
+
 class ListModel(Model):
     flags: State[list[bool]]
     index: State[int]
@@ -69,6 +78,22 @@ class TestModel:
         source = emit(ChildModel(name="Fleur").__compile__())
 
         assert source == '{name: "Fleur"}'
+
+    def test_model_reference_uses_declared_fields_and_properties(self) -> None:
+        profile = model_ref(Profile, ident("model"))
+        assert isinstance(profile, Profile)
+        assert isinstance(profile.child, ChildModel)
+        assert emit(profile.label.__compile__()) == "(model._prefix+model.child.name)"
+        assert emit(profile.child.__compile__()) == "model.child"
+        with pytest.raises(AttributeError):
+            getattr(profile, "typo")
+        with pytest.raises(TypeError, match="State.set"):
+            profile.child = ChildModel(name="other")
+
+    def test_initialized_model_keeps_nested_model_fields(self) -> None:
+        profile = Profile(_prefix="Hello ", child=ChildModel(name="Fleur"))
+        assert emit(profile.label.__compile__()) == '("Hello "+"Fleur")'
+        assert emit(profile.__compile__()) == '{_prefix: "Hello ",child: {name: "Fleur"}}'
 
     def test_expr_when_compiles_to_conditional_expression(self) -> None:
         model = model_ref(CounterModel, ident("model"))
@@ -121,6 +146,16 @@ class TestModel:
 
         assert source == "model.flags.with(1,true)"
 
+    def test_updates_share_nested_copies_and_respect_replacement_order(self) -> None:
+        flags = State.set(NestedListModel.list_model[ListModel.flags], [True])
+        index = State.set(NestedListModel.list_model[ListModel.index], 2)
+        replace = State.set(NestedListModel.list_model, ListModel(flags=[], index=0))
+        merged = emit((flags & index).__compile__())
+        assert merged.count("model.list_model") == 1
+        assert "{flags: [true],index: 2}" in merged
+        assert emit((flags & replace).__compile__()) == emit(replace.__compile__())
+        assert "Object.assign({},{flags: [],index: 0},{index: 2})" in emit((replace & index).__compile__())
+
     def test_collection_index_can_come_from_model_state(self) -> None:
         list_model = model_ref(ListModel, ident("model"))
         readonly_model = model_ref(ReadOnlyListModel, ident("model"))
@@ -155,6 +190,13 @@ class TestModel:
 
 
 class TestField:
+    def test_class_field_cannot_be_used_as_a_boolean_or_formatted(self) -> None:
+        with pytest.raises(TypeError, match="model.count"):
+            _ = f"Count: {CounterModel.count}"
+        with pytest.raises(TypeError, match="model.enabled"):
+            bool(BoolModel.enabled)
+        assert repr(CounterModel.count) == "Field(CounterModel.count)"
+
     def test_field_is_a_reference_and_not_an_expression(self) -> None:
         assert isinstance(CounterModel.count, Field)
         assert not isinstance(CounterModel.count, Expr)

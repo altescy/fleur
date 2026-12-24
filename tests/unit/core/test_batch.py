@@ -36,3 +36,14 @@ def test_sub_batch_rejects_subscriptions_with_the_same_key() -> None:
 
     with pytest.raises(ValueError, match="same key: clock"):
         Sub.batch(clock, nested)
+
+
+class Clock(MsgGroup):
+    TIME: Msg[int] = Msg()
+    NAME: Msg[str] = Msg()
+
+
+def test_interval_dispatches_a_numeric_timestamp() -> None:
+    assert Sub.interval("clock", 100, Clock.TIME).keys == ("clock",)
+    with pytest.raises(TypeError, match="timestamp"):
+        Sub.interval("clock", 100, Clock.NAME)  # pyright: ignore[reportArgumentType]

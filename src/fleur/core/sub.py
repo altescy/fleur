@@ -6,6 +6,7 @@ from typing_extensions import TypeVar
 from fleur.js.ast import ESTreeArrayExpression, ESTreeExpression
 from fleur.js.builder import literal
 
+from .expr import Expr, ensure_expr
 from .runtime import RUNTIME_BATCH, RUNTIME_INTERVAL, RUNTIME_MAP, RUNTIME_NONE, RUNTIME_SUB, runtime_call
 from .types import ModelT, MsgGroupT
 
@@ -58,8 +59,16 @@ class Sub(Generic[ModelT, MsgGroupT]):
         return Sub(runtime_call((RUNTIME_SUB, RUNTIME_MAP), tagger.__compile__(), sub.__compile__()), sub.keys)
 
     @staticmethod
-    def interval(key: str, ms: int, tagger: "GroupedMsg[_MsgGroupT, Any, None]") -> "Sub[Any, _MsgGroupT]":
-        call = runtime_call((RUNTIME_SUB, RUNTIME_INTERVAL), literal(key), literal(ms), tagger.__compile__())
+    def interval(
+        key: str,
+        ms: int | Expr[int],
+        tagger: "GroupedMsg[_MsgGroupT, Expr[int], None] | GroupedMsg[_MsgGroupT, None, None]",
+    ) -> "Sub[Any, _MsgGroupT]":
+        """Send the current time in milliseconds to an int event, or ignore it with a None event."""
+        event_type, _ = tagger._payload_types()
+        if event_type.origin not in (int, type(None)):
+            raise TypeError("Sub.interval() requires a Msg[int] timestamp or Msg[None] to ignore it")
+        call = runtime_call((RUNTIME_SUB, RUNTIME_INTERVAL), literal(key), ensure_expr(ms), tagger.__compile__())
         return Sub(call, (key,))
 
     def __compile__(self) -> ESTreeExpression:

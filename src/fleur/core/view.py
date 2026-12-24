@@ -3,14 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar, Union
 
-from fleur.core.model import Field, Model, model_ref, top_level_name
-from fleur.js.ast import (
-    ESTreeArrayExpression,
-    ESTreeExpression,
-    ESTreeFunctionBody,
-    ESTreeFunctionExpression,
-    ESTreeReturnStatement,
-)
+from fleur.core.model import Field, Model, top_level_name
+from fleur.js.ast import ESTreeArrayExpression, ESTreeExpression
 from fleur.js.builder import call, ident, json_expr, literal, member, member_expr, object_expr
 from fleur.types import ICompilable, JsonValue
 
@@ -185,14 +179,6 @@ class ForwardedView(View[ModelT, MsgGroupT], Generic[ModelT, ModelT_co, MsgGroup
         self._component = component
 
     def __compile__(self) -> ESTreeExpression:
-        # The child's view reads its own `model`, bound here to the parent's field.
-        child_view = self._component.view(model_ref(self._component.model_type, ident(MODEL_IDENT)))
-        mapped_child = runtime_call((RUNTIME_HTML, RUNTIME_MAP), self._tagger.__compile__(), child_view.__compile__())
-        return call(
-            ESTreeFunctionExpression(
-                id=None,
-                params=[ident(MODEL_IDENT)],
-                body=ESTreeFunctionBody(body=[ESTreeReturnStatement(argument=mapped_child)]),
-            ),
-            member(MODEL_IDENT, self._field_name),
-        )
+        # Only the child view rebinds `model`. The tagger can capture fields of the parent.
+        child = call(self._component.compile_view(), member(MODEL_IDENT, self._field_name))
+        return runtime_call((RUNTIME_HTML, RUNTIME_MAP), self._tagger.__compile__(), child)

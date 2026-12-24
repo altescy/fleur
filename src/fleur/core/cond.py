@@ -10,7 +10,8 @@ from fleur.js.ast import (
 )
 from fleur.js.builder import call, function_expr, literal
 
-from .expr import Expr, ValueRef, ensure_expr
+from ._refs import ValueType, value_ref, value_type
+from .expr import Expr, _Argument, _needs_binding, _resolve_value, _Resolved, _snapshot, ensure_expr
 from .types import FleurValue, FleurValueT, FleurValueU, ModelT
 
 if TYPE_CHECKING:
@@ -49,13 +50,20 @@ class Cond:
         consequent: FleurValueT | Expr[FleurValueT],
         alternate: FleurValueT | Expr[FleurValueT],
     ) -> "Expr[FleurValueT] | Model":
-        return ValueRef(
-            ESTreeConditionalExpression(
-                test=ensure_expr(condition),
-                consequent=ensure_expr(consequent),
-                alternate=ensure_expr(alternate),
-            )
-        )
+        kind = ValueType.merge(value_type(consequent), value_type(alternate))
+        test = ensure_expr(condition)
+        left = _snapshot(consequent)
+        right = _snapshot(alternate)
+
+        def build(expected: ValueType) -> _Resolved:
+            yes = _resolve_value(left, expected)
+            no = _resolve_value(right, expected)
+            ast = ESTreeConditionalExpression(test=test, consequent=yes.ast, alternate=no.ast)
+            return _Resolved(ast, ValueType.merge(yes.kind, no.kind))
+
+        if kind.for_read().model_type is None and (_needs_binding(left) or _needs_binding(right)):
+            return Expr._compose(kind, build, left, right)
+        return cast("Expr[FleurValueT] | Model", value_ref(kind, build(kind).ast))
 
     # An optional model seen as an instance, such as `HttpError.body` read from an event.
     @overload
@@ -101,13 +109,27 @@ class Cond:
         the counterpart for DOM actions.
         """
         present = ESTreeGeneratedIdentifier()
-        result = ensure_expr(then(cast(_ArgT, ValueRef(present))))
-        body = ESTreeConditionalExpression(
-            test=ESTreeBinaryExpression(operator="!=", left=present, right=literal(None)),
-            consequent=result,
-            alternate=ensure_expr(otherwise),
-        )
-        return ValueRef(call(function_expr([present], ESTreeReturnStatement(body)), ensure_expr(value)))
+        argument = _Argument(value_type(value).present(), present)
+        result = _snapshot(then(cast(_ArgT, argument.ref())))
+        fallback = _snapshot(otherwise)
+        initial = argument.kind
+
+        def build(expected: ValueType) -> _Resolved:
+            argument.kind = initial
+            yes = _resolve_value(result, expected.present())
+            no = _resolve_value(fallback, expected.present())
+            body = ESTreeConditionalExpression(
+                test=ESTreeBinaryExpression(operator="!=", left=present, right=literal(None)),
+                consequent=yes.ast,
+                alternate=no.ast,
+            )
+            ast = call(
+                function_expr([present], ESTreeReturnStatement(body)), ensure_expr(value, expected=argument.kind)
+            )
+            return _Resolved(ast, ValueType.merge(yes.kind, no.kind))
+
+        kind = ValueType.merge(value_type(result), value_type(fallback))
+        return Expr._compose(kind, build, result, fallback)
 
     @staticmethod
     def some(

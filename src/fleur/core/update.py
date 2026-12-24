@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Generic, Never, TypeVar, Union, cast
 
 from typing_extensions import TypeAlias
 
@@ -9,14 +9,13 @@ from fleur.js.ast import (
     ESTreeExpression,
     ESTreeFunctionBody,
     ESTreeFunctionExpression,
-    ESTreeIdentifier,
+    ESTreeGeneratedIdentifier,
     ESTreeReturnStatement,
+    ESTreeStatement,
     ESTreeSwitchCase,
     ESTreeSwitchStatement,
-    ESTreeVariableDeclaration,
-    ESTreeVariableDeclarator,
 )
-from fleur.js.builder import call, ident, index_expr, literal, member
+from fleur.js.builder import call, ident, index_expr, literal, member, variable
 
 from .cmd import Cmd
 from .expr import Expr
@@ -49,15 +48,11 @@ class ForwardedUpdate(Generic[ModelT_co, MsgGroupT_co]):
         self.tagger = tagger
 
     def __compile_update_result__(self) -> ESTreeExpression:
-        result_ident = ident("_result")
+        result_ident = ESTreeGeneratedIdentifier()
         child_update = self.component.compile_update()
 
         result_value = call(child_update, member(MODEL_IDENT, self.field_name), member(MESSAGE_IDENT, MESSAGE_EVENT))
-        result_decl = ESTreeVariableDeclaration(
-            declarations=[ESTreeVariableDeclarator(id=result_ident, init=result_value)],
-            kind="var",
-        )
-
+        result_decl = variable(result_ident, result_value)
         model_expr = ModelUpdate((self.field_name, Expr(index_expr(result_ident, 0)))).__compile__()
         cmd_expr = Cmd.map(self.tagger, Cmd(index_expr(result_ident, 1))).__compile__()
         result_pair = ESTreeArrayExpression(elements=[model_expr, cmd_expr])
@@ -82,6 +77,11 @@ CaseValue: TypeAlias = Union[
     ModelUpdate[ModelT],
     tuple[ModelUpdate[ModelT], Cmd[ModelT, MsgGroupT]],
     ForwardedUpdate[ModelT, MsgGroupT],
+]
+
+# A no-op constrains the group but supplies no evidence about the model, even as the first case.
+_UpdateCase: TypeAlias = tuple[
+    "GroupedMsg[MsgGroupT, Any, Any]", CaseValue[Never, MsgGroupT] | CaseValue[ModelT, MsgGroupT]
 ]
 
 
@@ -131,26 +131,26 @@ class Update(Generic[ModelT, MsgGroupT]):
 
     def __init__(
         self,
-        cases: list[
-            tuple[
-                "GroupedMsg[MsgGroupT, Any, Any]",
-                CaseValue[ModelT, MsgGroupT],
-            ]
-        ],
+        cases: list[_UpdateCase[MsgGroupT, ModelT]],
     ) -> None:
         self._cases = cases
 
     def __compile__(self) -> ESTreeExpression:
+        return self._compile()
+
+    def _compile(self, model: ESTreeGeneratedIdentifier | None = None) -> ESTreeExpression:
         switch_cases: list[ESTreeSwitchCase] = []
 
         for grouped_msg, value in self._cases:
-            return_stmt = ESTreeReturnStatement(argument=_compile_case_result(value))
-
-            switch_cases.append(ESTreeSwitchCase(test=literal(grouped_msg.name), consequent=[return_stmt]))
+            statements: list[ESTreeStatement] = []
+            if grouped_msg._case_binding is not None:
+                statements.append(variable(grouped_msg._case_binding, ident(MESSAGE_IDENT)))
+            statements.append(ESTreeReturnStatement(argument=_compile_case_result(value)))
+            switch_cases.append(ESTreeSwitchCase(test=literal(grouped_msg.name), consequent=statements))
 
         default_stmt = ESTreeReturnStatement(
             argument=ESTreeArrayExpression(
-                elements=[ESTreeIdentifier(name=MODEL_IDENT), runtime_call((RUNTIME_CMD, RUNTIME_NONE))],
+                elements=[ident(MODEL_IDENT), runtime_call((RUNTIME_CMD, RUNTIME_NONE))],
             ),
         )
 
@@ -161,12 +161,9 @@ class Update(Generic[ModelT, MsgGroupT]):
             cases=switch_cases,
         )
 
-        params = [
-            ESTreeIdentifier(name=MODEL_IDENT),
-            ESTreeIdentifier(name=MESSAGE_IDENT),
-        ]
-        return ESTreeFunctionExpression(
-            id=None,
-            params=params,
-            body=ESTreeFunctionBody(body=[switch_stmt]),
-        )
+        params = [ident(MODEL_IDENT), ident(MESSAGE_IDENT)]
+        body: list[ESTreeStatement] = []
+        if model is not None:
+            body.append(variable(model, params[0]))
+        body.append(switch_stmt)
+        return ESTreeFunctionExpression(id=None, params=params, body=ESTreeFunctionBody(body=body))

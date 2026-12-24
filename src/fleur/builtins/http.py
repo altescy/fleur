@@ -1,14 +1,13 @@
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from types import EllipsisType
 from typing import Generic, Literal, TypeAlias, Union, overload
 
-from typing_extensions import TypeVar
+from typing_extensions import TypeForm, TypeVar
 
 from fleur.core._shape import Shape, shape_of
 from fleur.core.expr import Expr
-from fleur.core.model import Model
+from fleur.core.model import Model, State
 from fleur.core.runtime import RUNTIME_HTTP, RUNTIME_REQUEST, runtime_call
 from fleur.core.task import TaskLike, TaskValueT
 from fleur.core.types import FleurValue
@@ -32,7 +31,6 @@ HttpErrorBodyT = TypeVar("HttpErrorBodyT", bound=FleurValue, default=JsonValue)
 _ErrorT = TypeVar("_ErrorT", bound=FleurValue)
 
 
-@dataclass(frozen=True, slots=True)
 class HttpError(Model, Generic[HttpErrorBodyT]):
     """A failed request.
 
@@ -41,22 +39,43 @@ class HttpError(Model, Generic[HttpErrorBodyT]):
     or the text when the body is not JSON. Other kinds have no body.
     """
 
-    kind: HttpErrorKind
-    message: str
-    url: str | None = None
-    status: int | None = None
-    status_text: str | None = None
-    body: HttpErrorBodyT | None = None
+    kind: State[HttpErrorKind]
+    message: State[str]
+    url: State[str | None]
+    status: State[int | None]
+    status_text: State[str | None]
+    body: State[HttpErrorBodyT | None]
+
+    def __init__(
+        self,
+        kind: HttpErrorKind,
+        message: str,
+        url: str | None = None,
+        status: int | None = None,
+        status_text: str | None = None,
+        body: HttpErrorBodyT | None = None,
+    ) -> None:
+        super().__init__(kind=kind, message=message, url=url, status=status, status_text=status_text, body=body)
 
 
-@dataclass(frozen=True, slots=True)
 class HttpResponse(Model, Generic[TaskValueT]):
-    ok: bool
-    status: int
-    status_text: str
-    url: str
-    headers: dict[str, str]
-    body: TaskValueT
+    ok: State[bool]
+    status: State[int]
+    status_text: State[str]
+    url: State[str]
+    headers: State[dict[str, str]]
+    body: State[TaskValueT]
+
+    def __init__(
+        self,
+        ok: bool,
+        status: int,
+        status_text: str,
+        url: str,
+        headers: dict[str, str],
+        body: TaskValueT,
+    ) -> None:
+        super().__init__(ok=ok, status=status, status_text=status_text, url=url, headers=headers, body=body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,17 +122,21 @@ class Http:
 
     @staticmethod
     @overload
-    def expectJson(body: type[TaskValueT]) -> _Expect[TaskValueT, JsonValue]: ...
+    def expectJson(body: TypeForm[TaskValueT]) -> _Expect[TaskValueT, JsonValue]: ...
 
     @staticmethod
     @overload
-    def expectJson(body: type[TaskValueT], *, error: type[_ErrorT]) -> _Expect[TaskValueT, _ErrorT]: ...
+    def expectJson(body: TypeForm[TaskValueT], *, error: TypeForm[_ErrorT]) -> _Expect[TaskValueT, _ErrorT]: ...
 
     @staticmethod
     def expectJson(
-        body: type[TaskValueT] | None = None, *, error: type[_ErrorT] | None = None
+        body: TypeForm[TaskValueT] | EllipsisType = ..., *, error: TypeForm[_ErrorT] | EllipsisType = ...
     ) -> _Expect[TaskValueT, _ErrorT] | _Expect[TaskValueT, JsonValue] | _Expect[JsonValue, JsonValue]:
         """Decode a JSON body, optionally checking it against a type such as `TodoOut` or `list[TodoOut]`.
+
+        For a named alias such as `type Todos = list[TodoOut]`, use `TypeForm(Todos)`
+        from `typing_extensions` so Pyright retains the aliased type. Pass runtime
+        types or alias objects. String type expressions have no declaring scope here.
 
         With a type, the runtime validates the body like an Elm JSON decoder: a body of another
         shape fails with `HttpError(kind="decode")`, and a response whose status is not 2xx fails
@@ -122,11 +145,12 @@ class Http:
         error), so the handler takes `Msg[HttpError[ValidationError]]`. Without a type, the body is
         any `JsonValue` and every status reaches the response handler.
         """
-        if body is None:
-            if error is not None:
+        # None is itself a type form for JSON null. Omission means no schema.
+        if body is ...:
+            if error is not ...:
                 raise TypeError("Http.expectJson(error=...) needs the type of the successful body as well")
             return _Expect[JsonValue, JsonValue]("json")
-        if error is None:
+        if error is ...:
             return _Expect[TaskValueT, JsonValue]("json", shape_of(body))
         return _Expect[TaskValueT, _ErrorT]("json", shape_of(body), shape_of(error))
 

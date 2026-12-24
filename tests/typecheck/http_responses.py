@@ -4,6 +4,8 @@
 from collections.abc import Sequence
 from typing import Any, assert_type
 
+from typing_extensions import TypeAliasType, TypeForm
+
 from fleur import (
     Array,
     Cmd,
@@ -18,12 +20,30 @@ from fleur import (
     MsgGroup,
     State,
 )
+from fleur.core.task import TaskLike
 from fleur.types import JsonValue
 
 
 class Todo(Model):
     id: State[int]
     title: State[str]
+
+
+Todos = TypeAliasType("Todos", list[Todo])
+Problem = TypeAliasType("Problem", dict[str, str])
+
+
+def alias_examples(body: TypeForm[Todos], error: TypeForm[Problem]) -> None:
+    load = Http.get("/todos", expect=Http.expectJson(TypeForm(Todos)))
+    assert_type(load, TaskLike[HttpResponse[list[Todo]], HttpError[JsonValue]])
+    typed = Http.get("/todos", expect=Http.expectJson(TypeForm(Todos), error=TypeForm(Problem)))
+    assert_type(typed, TaskLike[HttpResponse[list[Todo]], HttpError[dict[str, str]]])
+    assert_type(
+        Http.get("/", expect=Http.expectJson(body, error=error)),
+        TaskLike[HttpResponse[list[Todo]], HttpError[dict[str, str]]],
+    )
+    Cmd.task(load, Actions.LISTED, Actions.FAILED)
+    Cmd.task(load, Actions.LOADED, Actions.FAILED)  # pyright: ignore[reportArgumentType]
 
 
 class Screen(Model):
@@ -40,6 +60,11 @@ class Actions(MsgGroup):
 
 def loaded(event: HttpResponse[Todo]) -> ModelUpdate[Any]:
     assert_type(event.body.title, Expr[str])
+    assert_type(event.url, Expr[str])
+    assert_type(event.ok, Expr[bool])
+    assert_type(event.status, Expr[int])
+    assert_type(event.headers["x"], Expr[str])
+    _ = event.url.strip()  # pyright: ignore[reportAttributeAccessIssue]
     return State.unchanged()
 
 

@@ -13,9 +13,9 @@ strings, so passing those fields to the model constructor raises `TypeError: Unk
 
 Like Elm's `view : Model -> Html Msg`, the `update`, `view` and `subscriptions` of a component are
 functions of the model. Write them as lambdas or as functions that take the model, and read values
-from that parameter: `model.count`, `model.todo.title`, `model.items[0]`. A view or an update can
-only read the model it receives, so it cannot read another component's model or another case's
-event.
+from that parameter, for example `model.count`, `model.todo.title` or `model.items[0]`.
+When a parent passes an expression to a child component factory, the child can use that
+expression alongside its own model. Each reference keeps the scope where it was created.
 
 - A class attribute such as `EditorModel.name` names a field and is not a value. Use it for
   `State.set(EditorModel.name, value)`, for nested updates such as `State.set(Board.todo[Todo.title], value)`,
@@ -24,14 +24,21 @@ event.
   collection that updates compute, for example with `Array.update_at` or `Array.filter`, as
   `State[Sequence[T]]` or `State[Mapping[K, T]]`: the model is immutable, and these operations
   return read-only sequences, which keep literal item types such as `Literal["open", "closed"]`.
-- Build text from values with `+`: `"Count: " + model.count`. Formatting an expression in an
-  f-string raises `TypeError`.
+- Build text with `"Count: " + model.count`. Formatting a field, expression or model reference
+  in an f-string raises `TypeError`. Python cannot test a model reference for truth either.
+  Use `Cond.when(model.enabled, "On", "Off")` for a conditional.
 - A message's event reaches its case through `then`. Use `Msgs.X.then(value)` when the case needs no
   event, `Msgs.X.then(lambda event: ...)` for the event, and `Msgs.X.then(lambda event, context: ...)`
   for the context the message carries, such as the one `bind` supplies. Name an unused argument `_`.
   The number of required parameters decides what the case receives, so write the function with
   exactly one or two parameters; a second parameter with a default receives nothing. `then` takes
   one case, so combine several updates with `&`.
+- DOM event fields and scalar contexts are expressions. For example, `event.value` in an input
+  handler has type `Expr[str]`. Trim it with `String.trim(event.value)`. A named handler for
+  `Msg[PointerEvent, int]` can declare its parameters as `event: PointerEvent, index: Expr[int]`.
+- Combined updates read from the same original model. You can swap two nested fields with
+  `State.set(Board.pair[Pair.x], model.pair.y) & State.set(Board.pair[Pair.y], model.pair.x)`.
+  When writes overlap, the later write wins at that path.
 
 The snippets below show views and cases. Put a snippet that reads `model` inside a function that
 receives the model.
@@ -103,6 +110,30 @@ component with its own message group.
 Like an Elm `case`, `cases()` must handle every message of the group and raises a
 `ValueError` naming any it misses. Use `State.unchanged()` for a message that needs no state
 change. A click handler may also take a `Msg[None]` when the update does not read the event.
+For `Msg[None]`, the case receives `None` even if a browser event or timer triggered it.
+A context supplied by `bind` still reaches the second argument.
+
+To pass a transformation as context, import `Function` and `function` from
+`fleur.core.function`. For a message declared as `APPLY: Msg[None, Function[[int], int]]`,
+use `Actions.APPLY.bind(function(lambda n: n + n))`. The case can call the transformation
+with `Actions.APPLY.then(lambda _, transform: State.set(Counter.count, transform(3)))`.
+Fleur embeds the JavaScript function in the message. A model parameter such as
+`Function[[Todo], str]` makes its computed properties available in a lambda such
+as `function(lambda todo: todo.label)`.
+
+The same signature works in a `State` field, in an argument or return annotation
+of another function, and inside `array(...)` or `record(...)` assigned to a typed
+field. Collections capture their structure when you construct the expression or
+assign the field. Clearing the original list later leaves the stored entries intact.
+You can also call an indexed function directly, as in
+`array([read_label])[0](todo)`. The call supplies the argument type even after
+`Array.concat`, `Cond.when`, or a mapping such as
+`Array.map(readers, lambda reader: reader)[0](todo)`. This also works for
+`Object.entries(record({"label": read_label}))[0][1](todo)`.
+
+If a callback returns an untyped `Expr` and you need to index or call the result,
+keep the return annotation available at runtime. A type imported only inside
+`if TYPE_CHECKING:` cannot tell Fleur which model or function to use.
 
 Enable `strictListInference` (and `strictDictionaryInference`) in your Pyright configuration.
 Without it, a list that mixes views of different groups is inferred as `list[Unknown]` and
@@ -756,6 +787,14 @@ pass `subscriptions=lambda model: Sub.batch(Sub.interval("clock", 1000, Actions.
 component's message group, and `Sub.batch` raises `ValueError` when two subscriptions share
 a key, because the runtime tells active subscriptions apart by key.
 
+Declare `TICK: Msg[int]` to receive the time in milliseconds since the Unix epoch as an
+`Expr[int]`, or `TICK: Msg[None]` to ignore the time. A message with an integer page as its
+context can declare `TICK: Msg[int, int]`.
+
+For example, `Sub.interval("clock", model.delay, Actions.TICK.bind(model.page))` uses the
+latest page at each tick. Changing the page keeps the timer on schedule. Changing the delay
+restarts it. When the key disappears from the subscription list, the timer stops.
+
 ## Work with browser values
 
 Use `Array.length` to count items, `Array.sum` to total numeric values, and `Array.join` to
@@ -787,7 +826,39 @@ An item of a list of models is seen as an instance of its model: in
 callbacks, and in `model.todos[0]`. Read its fields as attributes; a nested model field reads
 the same way (`todo.owner.name`), and a misspelled field is a type error. At runtime the item is
 an expression, so compare it with `Cond.equal` rather than `==`. `Cond.when` with a model in
-both branches also gives a model.
+both branches also gives a model. A computed property such as `todo.label` works in all
+these cases. Forward references such as `State["Todo"]` resolve when the field is first used.
+The referenced class must be available at runtime.
+Type aliases such as `type Todos = list[Todo]` on Python 3.12+ work in `State[Todos]`.
+You can alias the whole field with `type TodoField = State[Todo]` and declare
+`selected: TodoField`. Python 3.11 supports these aliases via `typing_extensions.TypeAliasType`.
+For recursive data, define a model with a field such as `children: State[list["Node"]]`.
+Recursive type aliases raise `TypeError`.
+
+Fleur infers generic model arguments from initial values where possible. For a generic
+`Page[T]` with an empty list of items, construct `Page[Todo](items=[])` to specify the item
+type at runtime. A variable annotation alone cannot supply the type of an empty list.
+An enclosing model's `page: State[Page[Todo]]` also supplies the type when you read
+`model.page`, even if you initialized the field with `Page(items=[])`.
+Fleur stores a separately typed copy on the parent when it needs to supply those
+arguments. Assigning to `model.page.items` during initialization updates that copy.
+This also works through several generic fields, even if you read the nested
+item before assigning its parent.
+An explicitly typed `Page[Todo]` keeps its original instance.
+The enclosing field's declared item type also applies when the initial list
+contains only a subclass of `Todo`. This lets you assign any `Todo` later.
+Once a model collection has a known element type, combining it with an empty collection
+in `Cond.when` or `Array.concat` preserves that type in either order. Mixing a model
+with a subclass preserves the properties defined on their common model type.
+
+For `State[tuple[Sale, Item]]`, a constant index such as `model.items[0]` uses
+the type at that position. A dynamic index or an `Array.map` callback uses the
+common model type. When `Cond.when` selects between tuples of different lengths,
+the compiler looks up the position in each tuple before combining their types.
+Negative tuple indices count from the end for both literal
+and dynamic indices. The compiler knows every constant position. Pyright tracks
+individual positions for literal indices `0`, `1`, `2`, `-1`, `-2` and `-3`.
+Other indices use the sequence element type in static checks.
 
 Use `Cond.maybe` for a value that may be `None`. Like Haskell's `maybe` or Rust's `map_or`,
 it applies `then` to the present value, as a model when it is one, and gives `otherwise` when

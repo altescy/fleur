@@ -15,6 +15,7 @@ from .task import TaskLike
 from .types import FleurValue, ModelT, MsgGroupT
 
 if TYPE_CHECKING:
+    from .expr import Expr
     from .msg import GroupedMsg, MsgGroup
 
 # Method-scoped variable: class-level ones are not solved from the arguments of a classmethod.
@@ -57,8 +58,8 @@ class Cmd(Generic[ModelT, MsgGroupT]):
     @staticmethod
     def task(
         effect: TaskLike[_ValueT, _ErrorT],
-        ok: "GroupedMsg[_MsgGroupT, _ValueT, None]",
-        err: "GroupedMsg[_MsgGroupT, _ErrorT, None]",
+        ok: "GroupedMsg[_MsgGroupT, _ValueT, None] | GroupedMsg[_MsgGroupT, Expr[_ValueT], None]",
+        err: "GroupedMsg[_MsgGroupT, _ErrorT, None] | GroupedMsg[_MsgGroupT, Expr[_ErrorT], None]",
     ) -> "Cmd[Any, _MsgGroupT]":
         """Run a task and dispatch its result or error to a message that accepts that payload."""
         effect_thunk = ESTreeFunctionExpression(

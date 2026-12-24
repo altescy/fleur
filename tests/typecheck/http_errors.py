@@ -32,14 +32,16 @@ class Actions(MsgGroup):
 
 
 def rejected(event: HttpError[ValidationError]) -> ModelUpdate[Reply]:
-    assert_type(event.body, ValidationError | None)
+    assert_type(event.body, Expr[ValidationError | None])
+    assert_type(event.status, Expr[int | None])
+    _ = event.message.strip()  # pyright: ignore[reportAttributeAccessIssue]
     messages = Cond.maybe(event.body, then=lambda error: Array.map(error.detail, lambda issue: issue.msg))
     assert_type(messages, Expr[Sequence[str] | None])
     return State.set(Reply.messages, messages)
 
 
 def failed(event: HttpError) -> ModelUpdate[Any]:
-    assert_type(event.body, JsonValue | None)
+    assert_type(event.body, Expr[JsonValue | None])
     return State.unchanged()
 
 

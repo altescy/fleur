@@ -1,6 +1,7 @@
 import pytest
+from typing_extensions import TypeAliasType, TypeForm
 
-from fleur import Cmd, Model, Msg, MsgGroup, State, Url, builtins, emit
+from fleur import Cmd, Cond, Expr, Model, Msg, MsgGroup, State, Url, builtins, emit
 from fleur.core.model import model_ref
 from fleur.js.builder import ident
 from fleur.types import JsonValue
@@ -126,6 +127,24 @@ class Problem(Model):
     message: State[str]
 
 
+Screens = TypeAliasType("Screens", list[Screen])
+Failure = TypeAliasType("Failure", Problem)
+
+
+def test_typed_aliases_use_the_same_response_and_error_schemas() -> None:
+    aliased = builtins.Http.expectJson(TypeForm(Screens), error=TypeForm(Failure))
+    assert aliased == builtins.Http.expectJson(list[Screen], error=Problem)
+    assert aliased.shape is not None
+    assert aliased.error_shape is not None
+
+
+def test_http_requires_runtime_types_for_string_type_forms() -> None:
+    with pytest.raises(TypeError, match="resolved type.*Screen"):
+        builtins.Http.expectJson(TypeForm("Screen"))
+    with pytest.raises(TypeError, match="resolved type.*Problem"):
+        builtins.Http.expectJson(Screen, error=TypeForm("list[Problem]"))
+
+
 def test_typed_error_body_adds_its_shape_to_the_request() -> None:
     typed = emit(builtins.Http.get("/todos", expect=builtins.Http.expectJson(Screen, error=Problem)).__compile__())
     untyped = emit(builtins.Http.get("/todos", expect=builtins.Http.expectJson(Screen)).__compile__())
@@ -137,3 +156,44 @@ def test_typed_error_body_adds_its_shape_to_the_request() -> None:
 def test_error_type_needs_a_body_type() -> None:
     with pytest.raises(TypeError, match="needs the type of the successful body"):
         builtins.Http.expectJson(error=Problem)  # pyright: ignore[reportCallIssue]
+
+
+def test_explicit_null_type_is_distinct_from_omitting_a_schema() -> None:
+    assert builtins.Http.expectJson().shape is None
+    assert builtins.Http.expectJson(TypeForm(None)).shape == {"root": {"kind": "null"}, "defs": {}}
+    assert builtins.Http.expectJson(Screen, error=TypeForm(None)).error_shape == {"root": {"kind": "null"}, "defs": {}}
+
+
+class Entry(Model):
+    n: State[int]
+
+    @property
+    def twice(self) -> Expr[int]:
+        return self.n + self.n
+
+
+class Responses(MsgGroup):
+    ONE: Msg[builtins.HttpResponse["Entry"]] = Msg()
+    MANY: Msg[builtins.HttpResponse[list[Entry]]] = Msg()
+    FAILED: Msg[builtins.HttpError[Entry]] = Msg()
+
+
+def test_http_body_references_bind_declared_models() -> None:
+    update = Responses.cases(
+        Responses.ONE.then(lambda event: State.set(Entry.n, event.body.twice)),
+        Responses.MANY.then(lambda event: State.set(Entry.n, event.body[0].twice)),
+        Responses.FAILED.then(
+            lambda event: State.set(Entry.n, Cond.maybe(event.body, lambda item: item.twice, otherwise=0))
+        ),
+    )
+    source = emit(update.__compile__())
+    assert source.count(".event.body.n") == 2
+    assert source.count(".event.body[0].n") == 2
+    assert ".twice" not in source
+
+
+def test_direct_construction_preserves_body_type_arguments() -> None:
+    response = builtins.HttpResponse[list[Entry]](True, 200, "OK", "/", {}, [Entry(n=2)])
+    error = builtins.HttpError[Entry]("status", "failed", body=Entry(n=3))
+    assert emit(response.body[0].twice.__compile__()).count(".n") == 2
+    assert emit(Cond.maybe(error.body, lambda item: item.twice).__compile__()).count(".n") == 2

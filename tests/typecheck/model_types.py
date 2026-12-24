@@ -1,7 +1,9 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=error
 """Check that a component's initial model, update and view agree on one model type."""
 
-from fleur import Component, Model, Msg, MsgGroup, State, Update, View
+from typing import assert_type
+
+from fleur import Component, Expr, Model, Msg, MsgGroup, State, Update, View
 from fleur.core import PointerEvent
 from fleur.ui import Button, Text
 
@@ -14,8 +16,49 @@ class Profile(Model):
     name: State[str]
 
 
+class Special(Counter):
+    extra: State[str]
+
+
+def tuple_indices(pair: Expr[tuple[Special, Counter]], mixed: Expr[tuple[int, Profile, str]], index: Expr[int]) -> None:
+    assert_type(pair[0], Special)
+    assert_type(pair[1], Counter)
+    assert_type(pair[-2].extra, Expr[str])
+    assert_type(pair[-1], Counter)
+    assert_type(pair[index].count, Expr[int])
+    assert_type(mixed[0], Expr[int])
+    assert_type(mixed[1], Profile)
+    assert_type(mixed[-1], Expr[str])
+    _ = pair[1].extra  # pyright: ignore[reportAttributeAccessIssue]
+
+
 class Actions(MsgGroup):
     INC: Msg[PointerEvent] = Msg()
+
+
+class Mixed(MsgGroup):
+    NOOP: Msg[None] = Msg()
+    SET: Msg[None] = Msg()
+
+
+def unchanged_first(model: Counter) -> Update[Counter, Mixed]:
+    return Mixed.cases(Mixed.NOOP.then(State.unchanged()), Mixed.SET.then(State.set(Counter.count, 1)))
+
+
+def unchanged_in_combination(model: Counter) -> Update[Counter, Actions]:
+    return Actions.cases(Actions.INC.then(State.unchanged() & State.set(Counter.count, 1)))
+
+
+def wrong_combination(model: Counter) -> Update[Counter, Actions]:
+    return Actions.cases(Actions.INC.then(State.unchanged() & State.set(Profile.name, "x")))  # pyright: ignore[reportReturnType]
+
+
+def foreign_after_unchanged(model: Counter) -> Update[Counter, Mixed]:
+    return Mixed.cases(Mixed.NOOP.then(State.unchanged()), Mixed.SET.then(State.set(Profile.name, "x")))  # pyright: ignore[reportReturnType]
+
+
+def foreign_before_unchanged(model: Counter) -> Update[Counter, Mixed]:
+    return Mixed.cases(Mixed.SET.then(State.set(Profile.name, "x")), Mixed.NOOP.then(State.unchanged()))  # pyright: ignore[reportReturnType]
 
 
 def counter_update(model: Counter) -> Update[Counter, Actions]:

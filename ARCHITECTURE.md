@@ -132,13 +132,55 @@ class CounterModel(Model):
 - **On the class** (`CounterModel.count`) — returns a `Field[CounterModel, int]`, a reference naming the field for `State.set`, `Update.forward` and `View.forward`. It is not an `Expr` and cannot be read as a value. `Board.todo[Todo.title]` refers to a field of a nested model.
 - **On an instance** (`model.count`) — returns the value: an `Expr`, or for a model-typed field an instance of that model.
 
-`update`, `view` and `subscriptions` are functions of the model, as in Elm's `view : Model -> Html Msg`. `Component` calls each once at compile time with `model_ref(ModelType, ident("model"))`, a `ValueRef` typed as an instance of the model, whose attribute reads become JS member accesses (`model.count`). Values can only be read from the model a function receives, so a view cannot read another component's model.
+`Component` calls `update`, `view` and `subscriptions` at compile time with a reference to
+the initial model's type. The compiler creates an instance without initializing state.
+Each callback gets a distinct generated identifier so a nested function can capture an
+outer model. The examples below use readable names for these bindings.
+
+`core/_refs.py` resolves each field or message annotation separately in its defining scope.
+Unrelated annotations can refer to imports under `TYPE_CHECKING`. A missing name in a
+required annotation produces an error identifying the class and field.
+At class creation the metaclass follows outer aliases just far enough to find
+`State`. Reading the field expands its type arguments in the defining scope.
+Recursive models use references in HTTP schemas. A cycle made entirely of aliases
+raises `TypeError` during expansion. Schema keys retain Python's `Literal` type
+identity so `Literal[True]` and `Literal[1]` have separate definitions.
+
+`State` stores the initial value before binding it to a field type. Python sets
+`__orig_class__` after construction, so the descriptor resolves type arguments on read.
+When omitted, the compiler infers them from the initial fields. For a nested subclass
+the compiler matches its declared base against the field type in either direction.
+An unparameterized child that needs its parent's type arguments is copied once
+and stored on that field. Repeated reads and writes see the same initialized child.
+Each copy tracks its own bound fields. It specializes descendants on first read,
+even if the original owner already read them. Assigning a replacement clears
+that field's binding. When a sibling assignment changes the inferred type,
+the compiler updates the existing child and its bound descendants in place.
+The parent's declared arguments constrain later writes. Inference supplies any
+extra subclass parameters. Whole-model writes and optional children use the
+same specialization rule. Inherited message descriptors resolve their event and
+context types through the group's generic bases.
+
+`ValueType.merge` combines information from all branches and collection inputs.
+An empty collection supplies no element type. Fixed tuples of equal length merge
+by position. Other tuple alternatives stay separate until indexing, so negative
+indices count from each alternative's end. Concatenation combines element types
+across all positions. Indexing, mapping and optional lookups use this information to construct
+model references that support Python properties and helper methods. A symbolic read
+can use a common model ancestor or the item type of alternative collections. HTTP
+validation retains the separate alternatives and the fields of each specialization.
+A fixed tuple preserves positional types for constant indices. Dynamic lookup,
+iteration, filtering and sorting use the common element type.
 
 `State.set(field, value)` produces a `ModelUpdate` that compiles to an immutable update:
 
 ```js
 Object.assign({}, model, { count: model.count + 1 })
 ```
+
+Combining updates with `&` retains the full path of each write until compilation. The compiler
+groups paths by common prefix and emits one copy of each changed object. Right-hand sides
+read the original model. Replacing an object discards earlier writes under its path.
 
 ### 3.3 `MsgGroup` and `Msg`
 
@@ -156,7 +198,48 @@ class CounterMsg(MsgGroup):
 (event) => ({ type: "INC", event: event, context: null })
 ```
 
-Each case receives its own message's payload through `then`: `then(value)`, `then(lambda event: ...)`, or `then(lambda event, context: ...)` for a context supplied by `bind`. `then` calls the function at compile time with `ValueRef`s for `message.event` and `message.context`, whose attribute reads accumulate chains like `message.event.client_x`. The number of required positional parameters decides what is passed, matching the overload the type checker picks.
+Each case receives its own message's payload through `then(value)`, `then(lambda event: ...)`,
+or `then(lambda event, context: ...)` for a context supplied by `bind`. The callback builds
+expressions for `message.event` and `message.context` at compile time. DOM event fields,
+JSON payloads and scalar contexts expose `Expr` operations. Declared state models use
+the same field descriptors as the component model. A callback case owns a generated
+message binding, which the switch initializes from its local message parameter. This
+keeps parent and child payloads distinct even when a case is built before its component.
+
+For `Msg[None]` the builder emits a null event and the Python case receives `None`.
+When constructing a `GroupedMsg` directly without a descriptor, supply its type arguments,
+as in `GroupedMsg[Actions, Expr[int], None](Actions, "tick")`. The event type survives
+`bind`. Without either source of type information the compiler raises `TypeError`.
+
+A function context retains its declared positional signature. For one to three parameters,
+`Expr.__call__` also accepts an `Expr[T]` wherever the signature declares `T`. Longer
+signatures use the declared parameter types directly. Compilation checks arity and
+primitive literal arguments when the signature is available at runtime.
+The compiler embeds the function expression at the point of use. The destination
+field, message context signature, array element type or direct call arguments
+supply the types of the callback parameters. Parameter annotations fill any
+remaining gaps. A higher-order call passes its parameter types to the argument
+expressions and its result type to a returned callback. Collections containing
+callbacks snapshot their structure and defer compilation until the destination
+signature is available. Indexing, concatenation and conditional expressions
+pass the expected type through to their inputs. A call can also supply the
+signature through its arguments, including inside a mapping callback.
+Multiple calls to the same callback contribute argument types by position.
+Nested collections pass those requirements back to the source. Tuple branches
+of different lengths resolve each index against their own length.
+`Array.map` and `Cond.maybe` evaluate the Python callback once. When it returns
+a function, each use of the result can supply its own signature. `Object.entries`
+keeps the key and value types in separate tuple positions.
+Optional function results use the signature of the present alternative.
+Arithmetic expressions carry their inferred result types. An already compiled
+expression can be emitted even if a return annotation names a type imported
+only under `TYPE_CHECKING`. When an index, a collection operation or a function
+call requires the missing type, compilation reports the unresolved annotation.
+
+The compiler lets Python apply omitted defaults when building
+the callback. An array callback receives only the item, so the browser's index
+argument cannot override a Python default. If calls to the same function
+both supply and omit an argument, its JavaScript parameter carries the default.
 
 `MsgGroup.cases(*cases)` collects `(GroupedMsg, case_value)` pairs into an `Update`.
 
@@ -446,7 +529,9 @@ sequenceDiagram
     D->>P: enqueue msg
     P->>Up: update(model, msg) → [newModel, cmd]
     P->>R: render(newModel)
-    P->>RS: refreshSubs(newModel)
+    opt Model changed
+        P->>RS: refreshSubs(newModel)
+    end
     P->>RC: runCmd(cmd)
 ```
 
@@ -480,7 +565,9 @@ At runtime (`runtime/src/http/client.ts`):
 - Decodes body per `expect` (`"json"` → `response.json()`, `"text"` → `response.text()`).
 - With `expectJson(T)`, validates the body against the shape that `fleur.core._shape` derives from `T` (`runtime/src/http/shape.ts`); a mismatch is a `decode` error and a non-2xx status is a `status` error. A `status` error carries the response body in `body`, checked against `expectJson(T, error=E)` when given and `null` when it has another shape.
 
-`HttpError` is a frozen dataclass (`src/fleur/builtins/http.py`) describing failures: `kind`, `message`, `url`, `status`, `status_text`.
+`HttpResponse` and `HttpError` in `src/fleur/builtins/http.py` use `State` fields. Scalar
+fields are expressions. The response body retains its declared type, and the error
+body is optional.
 
 ---
 
@@ -639,10 +726,11 @@ Child messages are delegated to the child's update function; the resulting model
 `View.forward(AppModel.counter, counter_component, AppMsg.COUNTER)` renders the child component's view and compiles to:
 
 ```js
-(function(model) { return __fleur.Html.map(counterTagger, counterViewExpr); })(model.counter)
+__fleur.Html.map(counterTagger, (function(model) { return counterViewExpr; })(model.counter))
 ```
 
-The child view is called with the relevant slice of the parent model; all messages from the child view are lifted into the parent via `Html.map`.
+Only the child view binds `model` to the child state. The tagger passed to `Html.map` can
+read the parent model when binding a context.
 
 ---
 
@@ -671,11 +759,41 @@ sequenceDiagram
 
     M->>RS: subscriptions(newModel) → [{key:"tick", …}]
     RS->>AS: compare keys with currently active subs
-    RS->>SI: start new subs not yet active
-    RS->>AS: stop subs no longer in list (clearInterval)
+    RS->>AS: refresh taggers of timers with unchanged delay
+    RS->>SI: stop removed timers and timers with changed delay
+    RS->>SI: start new timers and timers with changed delay
 ```
 
-`refreshSubs()` is called after every model update. Subscriptions are identified by key, preventing duplicates. Removing a subscription from the list returned by `subscriptions(model)` causes the interval to be cleared automatically.
+The program evaluates `subscriptions(model)` at startup and whenever the immutable
+model changes according to `Object.is`. A command still runs on an unchanged model. Each program
+owns the handles returned by `Subscription.start`. Calling a handle stops that subscription.
+A handle can implement `update(next)` and return `true` to keep running with the next
+description. If it returns `false`, the manager stops the old subscription before starting
+its replacement. Removing a key always stops its handle.
+
+For a plain stop function, `key` identifies the subscription slot and `identity`
+identifies the configuration running there. If either description specifies an
+identity, the two identities must match to keep the handle. Otherwise the manager
+compares the `start` function and the remaining enumerable own string-keyed
+options captured before startup. Data values use `Object.is`. For accessors the
+manager compares the getter and setter functions without invoking them.
+Notification timing has no effect on this decision.
+
+When rebuilding closures or options containing objects, use a stable identity
+such as `identity = "feed:" + channel` or implement `handle.update(next)`.
+Private fields and other hidden configuration also require an explicit identity
+or update method. Change the identity when the configuration requires a restart.
+Keep subscription descriptions immutable and derive them from the model.
+
+The program queues synchronous startup notifications until all handles are registered.
+It processes them in order before the initial command. A nested refresh during reconciliation
+takes effect afterward, using the latest requested subscription list.
+
+`Sub.map` composes taggers separately from the underlying source. Adding or removing a
+mapping preserves an interval with the same key and delay. Each program owns its mapping.
+Messages emitted synchronously during a source update are buffered. An accepted update
+delivers them with the new mapping. A rejected or throwing update discards them.
+Stopping a handle also suppresses later notifications from the retired source.
 
 ---
 
