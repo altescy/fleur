@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Generic, Never, TypeVar, Union, cast
 
 from typing_extensions import TypeAlias
 
@@ -9,18 +9,17 @@ from fleur.js.ast import (
     ESTreeExpression,
     ESTreeFunctionBody,
     ESTreeFunctionExpression,
-    ESTreeIdentifier,
+    ESTreeGeneratedIdentifier,
     ESTreeReturnStatement,
+    ESTreeStatement,
     ESTreeSwitchCase,
     ESTreeSwitchStatement,
-    ESTreeVariableDeclaration,
-    ESTreeVariableDeclarator,
 )
-from fleur.js.builder import call, ident, index_expr, literal, member
+from fleur.js.builder import call, ident, index_expr, literal, member, variable
 
 from .cmd import Cmd
 from .expr import Expr
-from .model import ModelState, ModelUpdate
+from .model import Field, ModelUpdate, top_level_name
 from .runtime import MESSAGE_EVENT, MESSAGE_IDENT, MESSAGE_TYPE, MODEL_IDENT, RUNTIME_CMD, RUNTIME_NONE, runtime_call
 from .types import ModelT, ModelT_co, MsgGroupT, MsgGroupT_co
 
@@ -49,15 +48,11 @@ class ForwardedUpdate(Generic[ModelT_co, MsgGroupT_co]):
         self.tagger = tagger
 
     def __compile_update_result__(self) -> ESTreeExpression:
-        result_ident = ident("_result")
-        child_update = self.component.update.__compile__()
+        result_ident = ESTreeGeneratedIdentifier()
+        child_update = self.component.compile_update()
 
         result_value = call(child_update, member(MODEL_IDENT, self.field_name), member(MESSAGE_IDENT, MESSAGE_EVENT))
-        result_decl = ESTreeVariableDeclaration(
-            declarations=[ESTreeVariableDeclarator(id=result_ident, init=result_value)],
-            kind="var",
-        )
-
+        result_decl = variable(result_ident, result_value)
         model_expr = ModelUpdate((self.field_name, Expr(index_expr(result_ident, 0)))).__compile__()
         cmd_expr = Cmd.map(self.tagger, Cmd(index_expr(result_ident, 1))).__compile__()
         result_pair = ESTreeArrayExpression(elements=[model_expr, cmd_expr])
@@ -84,6 +79,19 @@ CaseValue: TypeAlias = Union[
     ForwardedUpdate[ModelT, MsgGroupT],
 ]
 
+# A no-op constrains the group but supplies no evidence about the model, even as the first case.
+_UpdateCase: TypeAlias = tuple[
+    "GroupedMsg[MsgGroupT, Any, Any]", CaseValue[Never, MsgGroupT] | CaseValue[ModelT, MsgGroupT]
+]
+
+
+def is_case_value(value: object) -> bool:
+    """Whether a case produced one of the forms an update accepts."""
+    if isinstance(value, tuple):
+        pair = cast(tuple[object, ...], value)
+        return len(pair) == 2 and isinstance(pair[0], ModelUpdate) and isinstance(pair[1], Cmd)
+    return isinstance(value, (ModelUpdate, ForwardedUpdate))
+
 
 def _compile_case_result(value: CaseValue[Any, Any]) -> ESTreeExpression:
     if isinstance(value, tuple):
@@ -96,7 +104,7 @@ def _compile_case_result(value: CaseValue[Any, Any]) -> ESTreeExpression:
     if isinstance(value, ForwardedUpdate):
         return value.__compile_update_result__()
 
-    raise TypeError("Update case must return ModelState.set(...), (ModelUpdate, Cmd), or Update.forward(...)")
+    raise TypeError("Update case must return State.set(...), (ModelUpdate, Cmd), or Update.forward(...)")
 
 
 class Update(Generic[ModelT, MsgGroupT]):
@@ -110,7 +118,7 @@ class Update(Generic[ModelT, MsgGroupT]):
 
     @staticmethod
     def forward(
-        field: ModelState[_ParentModelT, _ChildModelT],
+        field: Field[_ParentModelT, _ChildModelT],
         component: "Component[_ChildModelT, _ChildMsgGroupT]",
         tagger: "GroupedMsg[_ParentMsgGroupT, _ChildMsgGroupT, None]",
     ) -> ForwardedUpdate[_ParentModelT, _ParentMsgGroupT]:
@@ -119,30 +127,30 @@ class Update(Generic[ModelT, MsgGroupT]):
         The field must hold the child's model type, and the tagger must carry the child's message
         group as its event, as in `CHILD: Msg[ChildMsg] = Msg()`.
         """
-        return ForwardedUpdate(field._field_name, component, tagger)
+        return ForwardedUpdate(top_level_name(field), component, tagger)
 
     def __init__(
         self,
-        cases: list[
-            tuple[
-                "GroupedMsg[MsgGroupT, Any, Any]",
-                CaseValue[ModelT, MsgGroupT],
-            ]
-        ],
+        cases: list[_UpdateCase[MsgGroupT, ModelT]],
     ) -> None:
         self._cases = cases
 
     def __compile__(self) -> ESTreeExpression:
+        return self._compile()
+
+    def _compile(self, model: ESTreeGeneratedIdentifier | None = None) -> ESTreeExpression:
         switch_cases: list[ESTreeSwitchCase] = []
 
         for grouped_msg, value in self._cases:
-            return_stmt = ESTreeReturnStatement(argument=_compile_case_result(value))
-
-            switch_cases.append(ESTreeSwitchCase(test=literal(grouped_msg.name), consequent=[return_stmt]))
+            statements: list[ESTreeStatement] = []
+            if grouped_msg._case_binding is not None:
+                statements.append(variable(grouped_msg._case_binding, ident(MESSAGE_IDENT)))
+            statements.append(ESTreeReturnStatement(argument=_compile_case_result(value)))
+            switch_cases.append(ESTreeSwitchCase(test=literal(grouped_msg.name), consequent=statements))
 
         default_stmt = ESTreeReturnStatement(
             argument=ESTreeArrayExpression(
-                elements=[ESTreeIdentifier(name=MODEL_IDENT), runtime_call((RUNTIME_CMD, RUNTIME_NONE))],
+                elements=[ident(MODEL_IDENT), runtime_call((RUNTIME_CMD, RUNTIME_NONE))],
             ),
         )
 
@@ -153,12 +161,9 @@ class Update(Generic[ModelT, MsgGroupT]):
             cases=switch_cases,
         )
 
-        params = [
-            ESTreeIdentifier(name=MODEL_IDENT),
-            ESTreeIdentifier(name=MESSAGE_IDENT),
-        ]
-        return ESTreeFunctionExpression(
-            id=None,
-            params=params,
-            body=ESTreeFunctionBody(body=[switch_stmt]),
-        )
+        params = [ident(MODEL_IDENT), ident(MESSAGE_IDENT)]
+        body: list[ESTreeStatement] = []
+        if model is not None:
+            body.append(variable(model, params[0]))
+        body.append(switch_stmt)
+        return ESTreeFunctionExpression(id=None, params=params, body=ESTreeFunctionBody(body=body))

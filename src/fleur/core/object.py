@@ -4,7 +4,8 @@ from typing import Any
 from fleur.js.ast import ESTreeConditionalExpression, ESTreeMemberExpression
 from fleur.js.builder import call, ident, literal, member_expr
 
-from .expr import Expr, ensure_expr
+from ._refs import ValueType, value_type
+from .expr import Expr, _resolve_value, _Resolved, _snapshot, ensure_expr
 from .types import FleurValueT, KeyT
 
 
@@ -19,21 +20,44 @@ class Object:
 
     @staticmethod
     def values(obj: Expr[Mapping[str, FleurValueT]]) -> Expr[Sequence[FleurValueT]]:
-        return Expr[Sequence[FleurValueT]](call(member_expr(ident("Object"), "values"), obj.__compile__()))
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(obj, expected.item().mapping())
+            ast = call(member_expr(ident("Object"), "values"), source.ast)
+            return _Resolved(ast, source.kind.item().sequence())
+
+        return Expr._compose(obj._value_type.item().sequence(), build, obj)
 
     @staticmethod
     def entries(obj: Expr[Mapping[KeyT, FleurValueT]]) -> Expr[Sequence[tuple[KeyT, FleurValueT]]]:
-        return Expr(call(member_expr(ident("Object"), "entries"), obj.__compile__()))
+        def entries_type(source: ValueType) -> ValueType:
+            return ValueType(tuple, (ValueType(str), source.item())).sequence()
+
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(obj, expected.item().item(1).mapping())
+            ast = call(member_expr(ident("Object"), "entries"), source.ast)
+            return _Resolved(ast, entries_type(source.kind))
+
+        return Expr._compose(entries_type(obj._value_type), build, obj)
 
     @staticmethod
     def assign(
         target: Expr[Mapping[KeyT, FleurValueT]],
         *sources: Mapping[KeyT, FleurValueT] | Expr[Mapping[KeyT, FleurValueT]],
     ) -> Expr[Mapping[KeyT, FleurValueT]]:
-        expr = target.__compile__()
-        for source in sources:
-            expr = call(member_expr(ident("Object"), "assign"), expr, ensure_expr(source))
-        return Expr(expr)
+        inputs = tuple(_snapshot(source) for source in sources)
+        kind = ValueType.merge(target._value_type, *(value_type(source) for source in inputs))
+
+        def build(expected: ValueType) -> _Resolved:
+            first = _resolve_value(target, expected)
+            expr = first.ast
+            kinds = [first.kind]
+            for source in inputs:
+                resolved = _resolve_value(source, expected)
+                expr = call(member_expr(ident("Object"), "assign"), expr, resolved.ast)
+                kinds.append(resolved.kind)
+            return _Resolved(expr, ValueType.merge(*kinds))
+
+        return Expr._compose(kind, build, target, *inputs)
 
     @staticmethod
     def get(obj: Expr[Mapping[KeyT, FleurValueT]], key: KeyT | Expr[KeyT]) -> Expr[FleurValueT | None]:
@@ -42,9 +66,17 @@ class Object:
         `obj[key]` assumes that the key exists. This returns `None` for a missing key, including
         names inherited from the object prototype such as `"constructor"`.
         """
-        compiled, name = obj.__compile__(), ensure_expr(key)
-        has_own = member_expr(member_expr(member_expr(ident("Object"), "prototype"), "hasOwnProperty"), "call")
-        value = ESTreeMemberExpression(object=compiled, property=name, computed=True)
-        return Expr(
-            ESTreeConditionalExpression(test=call(has_own, compiled, name), consequent=value, alternate=literal(None))
-        )
+
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(obj, expected.present().mapping())
+            compiled = source.ast
+            name = ensure_expr(key)
+            has_own = member_expr(member_expr(member_expr(ident("Object"), "prototype"), "hasOwnProperty"), "call")
+            value = ESTreeMemberExpression(object=compiled, property=name, computed=True)
+            ast = ESTreeConditionalExpression(
+                test=call(has_own, compiled, name), consequent=value, alternate=literal(None)
+            )
+
+            return _Resolved(ast, source.kind.item())
+
+        return Expr._compose(obj._value_type.item(), build, obj)

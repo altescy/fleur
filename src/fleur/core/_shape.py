@@ -2,22 +2,31 @@
 
 import types
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Any, ForwardRef, Literal, Union, get_args, get_origin
 
 from fleur.types import JsonValue
 
-from .model import Model, State
+from ._refs import ValueType
+from .model import Model
 
 Shape = dict[str, JsonValue]
+_Definitions = dict[ValueType, tuple[str, JsonValue]]
 
 
 def shape_of(value_type: object) -> Shape:
     """Return `{"root": shape, "defs": {...}}`, with each model described once under `defs`."""
-    defs: dict[str, JsonValue] = {}
-    return {"root": _shape(value_type, defs), "defs": defs}
+    defs: _Definitions = {}
+    root = _shape(ValueType.of(value_type), defs)
+    return {"root": root, "defs": dict(defs.values())}
 
 
-def _shape(value_type: object, defs: dict[str, JsonValue]) -> JsonValue:
+def _shape(kind: ValueType, defs: _Definitions) -> JsonValue:
+    value_type, args = kind.origin, kind.args
+    if isinstance(value_type, (str, ForwardRef)):
+        raise TypeError(
+            f"Http.expectJson() requires a resolved type. Got {value_type!r}. "
+            "Pass the type object or wrap a named alias in TypeForm without quotes."
+        )
     if value_type is None or value_type is type(None):
         return {"kind": "null"}
     if value_type is Any:
@@ -31,18 +40,17 @@ def _shape(value_type: object, defs: dict[str, JsonValue]) -> JsonValue:
     if value_type is str:
         return {"kind": "string"}
     if isinstance(value_type, type) and issubclass(value_type, Model):
-        return _model_shape(value_type, defs)
+        return _model_shape(value_type, kind, defs)
 
-    origin, args = get_origin(value_type), get_args(value_type)
-    if origin is Literal:
-        return {"kind": "literal", "values": [_literal(value) for value in args]}
-    if origin is Union or origin is types.UnionType:
+    if get_origin(value_type) is Literal:
+        return {"kind": "literal", "values": [_literal(value) for value in get_args(value_type)]}
+    if value_type is Union or value_type is types.UnionType:
         return {"kind": "union", "options": [_shape(option, defs) for option in args]}
-    if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+    if value_type is tuple and len(args) == 2 and args[1].origin is Ellipsis:
         return {"kind": "list", "item": _shape(args[0], defs)}
-    if isinstance(origin, type) and issubclass(origin, Mapping) and len(args) == 2:
+    if isinstance(value_type, type) and issubclass(value_type, Mapping) and len(args) == 2:
         return {"kind": "dict", "value": _shape(args[1], defs)}
-    if isinstance(origin, type) and issubclass(origin, Sequence) and origin is not tuple and len(args) == 1:
+    if isinstance(value_type, type) and issubclass(value_type, Sequence) and value_type is not tuple and len(args) == 1:
         return {"kind": "list", "item": _shape(args[0], defs)}
     raise TypeError(f"Cannot describe the JSON shape of {value_type!r}")
 
@@ -53,16 +61,16 @@ def _literal(value: object) -> JsonValue:
     raise TypeError(f"Literal value {value!r} is not JSON")
 
 
-def _model_shape(model: type[Model], defs: dict[str, JsonValue]) -> JsonValue:
+def _model_shape(model: type[Model], kind: ValueType, defs: _Definitions) -> JsonValue:
+    if kind in defs:
+        return {"kind": "ref", "name": defs[kind][0]}
     name = f"{model.__module__}.{model.__qualname__}"
-    if name not in defs:
-        defs[name] = None  # Reserve the name first, so that a recursive model refers to itself.
-        hints = get_type_hints(model)
-        fields: dict[str, JsonValue] = {}
-        for field in model.__state_fields__:
-            annotation = hints[field]
-            if get_origin(annotation) is not State:
-                raise TypeError(f"{model.__qualname__}.{field} is not declared as State[...]")
-            fields[field] = _shape(get_args(annotation)[0], defs)
-        defs[name] = {"kind": "object", "fields": fields}
+    if kind.args:
+        name += f"[{len(defs)}]"
+    # Reserve each specialization before following fields that can refer back to it.
+    defs[kind] = (name, None)
+    fields: dict[str, JsonValue] = {}
+    for field in model.__state_fields__:
+        fields[field] = _shape(kind.field(model, field), defs)
+    defs[kind] = (name, {"kind": "object", "fields": fields})
     return {"kind": "ref", "name": name}

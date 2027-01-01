@@ -1,8 +1,8 @@
-import { Cmd, Sub } from "./effects"
+import { Sub, subscriptionManager } from "./effects"
 import { diff } from "./diff"
 import { DomEventOrigin, domEventOrigin, withDomEventOrigin } from "./events"
 import { patch } from "./patch"
-import { Dispatch, Msg, RuntimeComponent, Subscription, VNode } from "./types"
+import { Dispatch, Msg, RuntimeComponent, VNode } from "./types"
 import { wrapDispatch } from "./vdom"
 
 const program =
@@ -12,12 +12,11 @@ const program =
     let vnode: VNode | undefined
     let root: Node = document.createComment("root")
 
-    const activeSubs = new Map<string, () => void>()
-
     const queue: { message: Msg; origin?: DomEventOrigin }[] = []
-    let running = false
+    // Queue synchronous notifications until the initial subscriptions are registered.
+    let running = true
 
-    const dispatch: Dispatch = (msg) => {
+    const dispatch: Dispatch = msg => {
       queue.push({ message: msg, origin: domEventOrigin() })
       process()
     }
@@ -31,9 +30,12 @@ const program =
           const { message, origin } = next
           withDomEventOrigin(origin, () => {
             const [m, cmd] = update(model, message)
+            const changed = !Object.is(model, m)
             model = m
             render()
-            refreshSubs()
+            // Subscriptions are a function of the immutable model. A notification
+            // with no state change must not recreate its own source.
+            if (changed) refreshSubs(subscriptions(model))
             runCmd(cmd)
           })
         }
@@ -44,23 +46,7 @@ const program =
 
     const runCmd = (cmd: (dispatch: Dispatch) => void): void => cmd(dispatch)
 
-    const refreshSubs = (): void => {
-      const next = new Map<string, Subscription>()
-      for (const s of subscriptions(model)) next.set(s.key, s)
-      for (const [k, u] of activeSubs) {
-        if (!next.has(k)) {
-          u()
-          activeSubs.delete(k)
-        }
-      }
-
-      for (const [k, s] of next) {
-        if (!activeSubs.has(k)) {
-          const unsub = s.start(dispatch)
-          activeSubs.set(k, unsub)
-        }
-      }
-    }
+    const refreshSubs = subscriptionManager(dispatch)
 
     const render = (): void => {
       const newVNode = wrapDispatch(dispatch, view(model))
@@ -76,7 +62,9 @@ const program =
     mountEl.appendChild(root)
 
     render()
-    refreshSubs()
+    refreshSubs(subscriptions(model))
+    running = false
+    process()
     runCmd(c0)
   }
 

@@ -47,6 +47,12 @@ class ESTreeGeneratedIdentifier(ESTreeIdentifier):
     name: str = ""
 
 
+@dataclasses.dataclass(slots=True)
+class ESTreeAssignmentPattern(ESTreePattern):
+    left: ESTreeIdentifier
+    right: ESTreeExpression
+
+
 ##
 ## Literals
 ##

@@ -28,7 +28,7 @@ class StatusMsg(MsgGroup):
 def app() -> Component[StatusModel, StatusMsg]:
     return Component(
         StatusModel(pending=False, text="Refresh to check the service."),
-        StatusMsg.cases(
+        lambda _: StatusMsg.cases(
             StatusMsg.REFRESH.then(
                 (
                     State.set(StatusModel.pending, True) & State.set(StatusModel.text, "Loading…"),
@@ -40,24 +40,19 @@ def app() -> Component[StatusModel, StatusMsg]:
                 )
             ),
             StatusMsg.RECEIVED.then(
-                State.set(StatusModel.pending, False)
+                lambda event: State.set(StatusModel.pending, False)
                 & State.set(
                     StatusModel.text,
-                    Cond.when(
-                        StatusMsg.RECEIVED.event.ok,
-                        StatusMsg.RECEIVED.event.body,
-                        "Could not load the service status.",
-                    ),
+                    Cond.when(event.ok, event.body, "Could not load the service status."),
                 )
             ),
             StatusMsg.FAILED.then(
-                State.set(StatusModel.pending, False)
-                & State.set(StatusModel.text, StatusMsg.FAILED.event.message)
+                lambda event: State.set(StatusModel.pending, False) & State.set(StatusModel.text, event.message)
             ),
         ),
-        VStack(
-            Button("Refresh", onclick=StatusMsg.REFRESH, props={"disabled": StatusModel.pending}),
-            Text(StatusModel.text, props={"role": "status"}),
+        lambda model: VStack(
+            Button("Refresh", onclick=StatusMsg.REFRESH, props={"disabled": model.pending}),
+            Text(model.text, props={"role": "status"}),
             gap="sm",
         ),
     )
@@ -83,12 +78,13 @@ a placeholder, raises `ValueError` when the update is built.
 ```python
 from fleur import Http, Url
 
+# Inside an update function, where `model` is the model it receives.
 save = Http.put(
-    Url.path("/todos/{id}", id=Editor.todo_id),
+    Url.path("/todos/{id}", id=model.todo_id),
     expect=Http.expectJson(),
     query={"notify": True},
-    headers={"Authorization": "Bearer " + Editor.token},
-    body={"title": Editor.title, "done": False},
+    headers={"Authorization": "Bearer " + model.token},
+    body={"title": model.title, "done": False},
 )
 ```
 
@@ -112,6 +108,27 @@ load = Http.get("/todos", expect=Http.expectJson(list[Todo]))
 # Declare LOADED as Msg[HttpResponse[list[Todo]]].
 ```
 
+For an alias declared with `type` or `typing_extensions.TypeAliasType`, wrap the alias
+in `TypeForm` at the call site. This lets Pyright infer the body type for both the
+success and error handlers. Passing the alias object directly works at runtime but
+Pyright sees only `TypeAliasType`. Pass the alias object without quotes.
+`TypeForm("Todos")` leaves a string at runtime even if Pyright resolves its type.
+`Http.expectJson` rejects these strings for both the success and error body because
+they carry no namespace in which to resolve the names. Forward references inside
+model declarations are resolved in the model's own module.
+
+```python
+from typing_extensions import TypeForm
+
+type Todos = list[Todo]  # Python 3.12+
+type Errors = dict[str, str]
+load = Http.get("/todos", expect=Http.expectJson(TypeForm(Todos), error=TypeForm(Errors)))
+# The handlers receive HttpResponse[list[Todo]] and HttpError[dict[str, str]].
+```
+
+Use `Http.expectJson()` to omit validation. `Http.expectJson(TypeForm(None))` checks
+for a JSON `null` body.
+
 The runtime checks the body against the type, like an Elm JSON decoder. A field of another
 type or a missing required field fails with `HttpError(kind="decode")`, whose message locates
 the mismatch, for example `body[0].title: expected string, got integer`. Extra fields are
@@ -119,9 +136,13 @@ ignored, and a missing field whose type allows `None` reads as `None`. A typed b
 successful response, so a status other than 2xx fails with `HttpError(kind="status")` instead
 of reaching the response handler.
 
-A decoded body and the items of a model list are seen as instances of their model, so read
-their fields as attributes: `Actions.LOADED.event.body.title`, or
-`Array.map(Board.todos, lambda todo: Text(todo.title))`. A misspelled field is a type error.
+Inside a handler, `event.status` on a successful response is an `Expr[int]`, and `event.url`
+is an `Expr[str]`. Use Fleur operations such as `String.trim(event.url)` for these browser
+values. A text body is also an `Expr[str]`.
+
+A decoded model body and the items of a model list are instances of their model, so read
+their fields as attributes: `event.body.title` in a `then(lambda event: ...)` case, or
+`Array.map(model.todos, lambda todo: Text(todo.title))` in a view. A misspelled field is a type error.
 
 Supported types are `str`, `int`, `float`, `bool`, `None`, `Literal[...]`, unions, `list[T]`,
 `Mapping[str, T]` and models. Another type raises `TypeError` when the request is built.
@@ -141,15 +162,19 @@ class ValidationError(Model):
     detail: State[list[Issue]]
 
 
-create = Http.post("/todos", body={"title": Editor.title}, expect=Http.expectJson(Todo, error=ValidationError))
+create = Http.post("/todos", body={"title": model.title}, expect=Http.expectJson(Todo, error=ValidationError))
 # Declare REJECTED as Msg[HttpError[ValidationError]] and pass it as the error message.
-issues = Cond.maybe(Actions.REJECTED.event.body, then=lambda error: error.detail, otherwise=[])
+# Its case stores the detail list in a `State[list[Issue]]` field named `issues`.
+Actions.REJECTED.then(
+    lambda event: State.set(Editor.issues, Cond.maybe(event.body, then=lambda error: error.detail, otherwise=[]))
+)
 ```
 
 The runtime checks the error body against the type, like a successful body. An error response of
-another shape, such as an HTML error page from a proxy, gives `body=None`, so handle that case
-with `Cond.maybe`; an empty body is `None` too. Without `error`, `body` is the decoded JSON, or
-the text when it is not JSON, typed as `JsonValue | None`. A timeout or a network failure while
+another shape, such as an HTML error page from a proxy, gives `body=None`. An empty body
+is `None` too. In the example, `event.body` has type `Expr[ValidationError | None]` and
+`Cond.maybe` gives the callback a `ValidationError`. Without `error`, the expression has type
+`Expr[JsonValue | None]` and holds the decoded JSON or the response text. A timeout or a network failure while
 the error body arrives is reported as that failure, not as a status error. The error message type must match: a request with
 `error=ValidationError` takes `Msg[HttpError[ValidationError]]`, and the type checker rejects a
 plain `Msg[HttpError]`.

@@ -1,17 +1,19 @@
 from collections.abc import Callable, Sequence
-from typing import TypeVar, cast, overload
+from typing import TypeVar, overload
 
 from fleur.js.ast import ESTreeLogicalExpression
 from fleur.js.builder import call, literal, member_expr
 
-from .expr import Expr, ensure_expr
-from .function import Function, function
+from ._refs import ValueType, value_type
+from .expr import Expr, _DeferredExpr, _resolve_value, _Resolved, _snapshot, ensure_expr
+from .expr import array as array_literal
+from .function import Function, _compile, _prepare, function
 from .model import Model
 from .runtime import runtime_call
-from .types import FleurValue, FleurValueT, FleurValueU
+from .types import FleurValueT, FleurValueU
 
 _SortKeyT = TypeVar("_SortKeyT", int, float, str)
-# A model item is passed to callbacks as an instance of its model (see `ValueRef`).
+# A model item is passed to callbacks as an instance of its model.
 _ItemModelT = TypeVar("_ItemModelT", bound=Model)
 # The implementations accept either form of callback; the overloads above are the contract.
 _ItemT = TypeVar("_ItemT")
@@ -24,18 +26,25 @@ class Array:
 
         `array[index]` assumes that the item exists. This returns `None` outside the array.
         """
-        item = call(member_expr(array.__compile__(), "at"), ensure_expr(index))
-        return Expr(ESTreeLogicalExpression(operator="??", left=item, right=literal(None)))
+        position = index if isinstance(index, int) else None
+
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(array, array._value_type.with_item(expected.present(), position))
+            item = call(member_expr(source.ast, "at"), ensure_expr(index))
+            ast = ESTreeLogicalExpression(operator="??", left=item, right=literal(None))
+            return _Resolved(ast, source.kind.item(position))
+
+        return Expr._compose(array._value_type.item(position), build, array)
 
     @staticmethod
     def length(array: Expr[Sequence[FleurValueT]]) -> Expr[int]:
         """Read the number of items in a browser array."""
-        return Expr(member_expr(array.__compile__(), "length"))
+        return Expr[int](member_expr(array.__compile__(), "length"))
 
     @staticmethod
     def join(array: Expr[Sequence[str]], separator: str | Expr[str] = ",") -> Expr[str]:
         """Join a browser array of strings with a separator."""
-        return Expr(call(member_expr(array.__compile__(), "join"), ensure_expr(separator)))
+        return Expr[str](call(member_expr(array.__compile__(), "join"), ensure_expr(separator)))
 
     @overload
     @staticmethod
@@ -74,9 +83,19 @@ class Array:
         fn: Function[[Expr[FleurValueT]], FleurValueU] | Callable[[_ItemT], FleurValueU | Expr[FleurValueU]],
     ) -> "Expr[Sequence[FleurValueU]]":
         """Transform each item. A model item is passed as the model, so read its fields as `item.title`."""
-        if not isinstance(fn, Function):
-            fn = function(fn)
-        return Expr(call(member_expr(array.__compile__(), "map"), fn.ast))
+        prepared = _prepare(fn, array._value_type.item())
+
+        def build(expected: ValueType) -> _Resolved:
+            callback = prepared.finish(expected.item())
+            inputs = callback.parameters[0].sequence() if callback.parameters else array._value_type
+            source = ensure_expr(array, expected=inputs)
+            return _Resolved(call(member_expr(source, "map"), callback.ast), callback.result_type.sequence())
+
+        kind = prepared.result_type.sequence()
+        if kind.needs_signature():
+            return _DeferredExpr(kind, build)
+        resolved = build(kind)
+        return Expr._typed(resolved.ast, resolved.kind)
 
     @overload
     @staticmethod
@@ -98,9 +117,15 @@ class Array:
         fn: Function[[Expr[FleurValueT]], bool] | Callable[[_ItemT], bool | Expr[bool]],
     ) -> "Expr[Sequence[FleurValueT]]":
         """Keep the items for which the predicate holds. A model item is passed as the model."""
-        if not isinstance(fn, Function):
-            fn = function(fn)
-        return Expr(call(member_expr(array.__compile__(), "filter"), fn.ast))
+        item = array._value_type.item()
+        callback = _compile(fn, item)
+        used = callback.parameters[0] if callback.parameters else item
+
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(array, used.combine_uses(expected.item()).sequence())
+            return _Resolved(call(member_expr(source.ast, "filter"), callback.ast), source.kind.item().sequence())
+
+        return Expr._compose(item.sequence(), build, array)
 
     @overload
     @staticmethod
@@ -128,8 +153,16 @@ class Array:
         descending: bool | Expr[bool] = False,
     ) -> Expr[Sequence[FleurValueT]]:
         """Return a stable sorted copy using a numeric or string key evaluated once per item."""
-        selector = key if isinstance(key, Function) else function(key)
-        return Expr(runtime_call(("sortBy",), array.__compile__(), selector.ast, ensure_expr(descending)))
+        item = array._value_type.item()
+        selector = _compile(key, item)
+        used = selector.parameters[0] if selector.parameters else item
+
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(array, used.combine_uses(expected.item()).sequence())
+            ast = runtime_call(("sortBy",), source.ast, selector.ast, ensure_expr(descending))
+            return _Resolved(ast, source.kind.item().sequence())
+
+        return Expr._compose(item.sequence(), build, array)
 
     @staticmethod
     def includes(
@@ -144,17 +177,33 @@ class Array:
         index: int | Expr[int],
         value: FleurValueT | Expr[FleurValueT],
     ) -> "Expr[Sequence[FleurValueT]]":
-        return Expr[Sequence[FleurValueT]](
-            call(member_expr(array.__compile__(), "with"), ensure_expr(index), ensure_expr(value))
-        )
+        item = _snapshot(value)
+        kind = ValueType.merge(array._value_type.item(), value_type(item)).sequence()
+
+        def build(expected: ValueType) -> _Resolved:
+            source = _resolve_value(array, expected)
+            updated = _resolve_value(item, expected.item())
+            ast = call(member_expr(source.ast, "with"), ensure_expr(index), updated.ast)
+            return _Resolved(ast, ValueType.merge(source.kind.item(), updated.kind).sequence())
+
+        return Expr._compose(kind, build, array, item)
 
     @staticmethod
     def concat(
         array: "Expr[Sequence[FleurValueT]]",
         *sequences: Sequence[FleurValueT | Expr[FleurValueT]] | Expr[Sequence[FleurValueT]],
     ) -> "Expr[Sequence[FleurValueT]]":
-        expr = array.__compile__()
-        for seq in sequences:
-            seq = cast(Expr | FleurValue, seq)
-            expr = call(member_expr(expr, "concat"), seq.__compile__() if isinstance(seq, Expr) else ensure_expr(seq))
-        return Expr[Sequence[FleurValueT]](expr)
+        sources = tuple(seq if isinstance(seq, Expr) else array_literal(seq) for seq in sequences)
+        items = ValueType.merge(array._value_type.item(), *(source._value_type.item() for source in sources))
+
+        def build(expected: ValueType) -> _Resolved:
+            first = _resolve_value(array, expected)
+            expr = first.ast
+            kinds = [first.kind.item()]
+            for source in sources:
+                resolved = _resolve_value(source, expected)
+                expr = call(member_expr(expr, "concat"), resolved.ast)
+                kinds.append(resolved.kind.item())
+            return _Resolved(expr, ValueType.merge(*kinds).sequence())
+
+        return Expr._compose(items.sequence(), build, array, *sources)

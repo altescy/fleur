@@ -86,7 +86,10 @@ def _emit(node: ast.ESTreeNode, settings: EmitterSettings, level: int, names: di
         return "break;" if node.label is None else f"break {_emit(node.label, settings, level, names)};"
     elif isinstance(node, ast.ESTreeCallExpression):
         args = comma.join(_emit(arg, settings, level, names) for arg in node.arguments)
-        return f"{_emit(node.callee, settings, level, names)}({args})"
+        callee = _emit(node.callee, settings, level, names)
+        if isinstance(node.callee, ast.ESTreeFunctionExpression):
+            callee = f"({callee})"
+        return f"{callee}({args})"
     elif isinstance(node, ast.ESTreeNewExpression):
         args = comma.join(_emit(arg, settings, level, names) for arg in node.arguments)
         return f"(new {_emit(node.callee, settings, level, names)}({args}))"
@@ -101,6 +104,8 @@ def _emit(node: ast.ESTreeNode, settings: EmitterSettings, level: int, names: di
         left = _emit(node.left, settings, level, names)
         right = _emit(node.right, settings, level, names)
         return f"({left}{operator_space}{node.operator}{_operand_space(node.operator, right, operator_space)}{right})"
+    elif isinstance(node, ast.ESTreeAssignmentPattern):
+        return f"{_emit(node.left, settings, level, names)}{op_space}={op_space}{_emit(node.right, settings, level, names)}"
     elif isinstance(node, ast.ESTreeAssignmentExpression):
         return f"({_emit(node.left, settings, level, names)}{op_space}{node.operator}{op_space}{_emit(node.right, settings, level, names)})"
     elif isinstance(node, ast.ESTreeUnaryExpression):

@@ -4,6 +4,7 @@ import dataclasses
 from collections.abc import Iterator
 
 from .ast import (
+    ESTreeAssignmentPattern,
     ESTreeCatchClause,
     ESTreeFunction,
     ESTreeGeneratedIdentifier,
@@ -71,4 +72,4 @@ def bound_generated_identifiers(node: ESTreeNode) -> Iterator[ESTreeGeneratedIde
         else:
             continue
         for pattern in patterns:
-            yield from generated_identifiers(pattern)
+            yield from generated_identifiers(pattern.left if isinstance(pattern, ESTreeAssignmentPattern) else pattern)

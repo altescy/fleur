@@ -61,9 +61,21 @@ export type Patch =
   | { type: "MOVE"; path: number[]; to: number[] }
   | { type: "REMOVE"; path: number[] }
 
+// The handle remains callable to stop the subscription. An optional update
+// accepts the next description or asks the manager to restart by returning false.
+export type SubscriptionHandle = (() => void) & {
+  update?: (next: Subscription) => boolean
+}
+
 export type Subscription = {
   key: string
-  start: (dispatch: Dispatch) => () => void
+  // For a plain stop handle, identify the configuration that can stay active.
+  // Supply this or implement handle.update when recreating a configured source.
+  // Otherwise compare start and enumerable own data values with Object.is,
+  // and accessors by function identity. Give private configuration a stable
+  // identity and change it whenever the underlying source should restart.
+  identity?: string
+  start: (dispatch: Dispatch) => SubscriptionHandle
 }
 
 export type RuntimeComponent<Model> = {
